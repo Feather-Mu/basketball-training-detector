@@ -1,0 +1,319 @@
+diff --git a/src/comotion_demo/models/comotion.py b/src/comotion_demo/models/comotion.py
+index d3ec780..2f96afe 100644
+--- a/src/comotion_demo/models/comotion.py
++++ b/src/comotion_demo/models/comotion.py
+@@ -36,12 +36,26 @@ class CoMotion(nn.Module):
+         self.shot_detector = ContentDetector(threshold=50.0, min_scene_len=3)
+         self.frame_count = 0
+ 
+-    def init_tracks(self, image_res):
+-        """Initialize track handler."""
+-        self.handler = track.TrackHandler(track.default_dims, image_res)
++    def init_tracks(self, image_res, **handler_kwargs):
++        """Initialize track handler.
++
++        Extra keyword arguments are forwarded to :class:`TrackHandler` so an
++        external detector can relax the initialization and deletion thresholds
++        (e.g. ``init_conf_thr``, ``init_match_thr``, ``max_output_tracks``).
++        """
++        self.handler = track.TrackHandler(track.default_dims, image_res, **handler_kwargs)
+ 
+     @torch.inference_mode()
+-    def forward(self, image, K, detection_only=False, use_mps=False):
++    def forward(
++        self,
++        image,
++        K,
++        detection_only=False,
++        use_mps=False,
++        external_detections=None,
++        external_min_match_iou=0.05,
++        external_person_height=1.70,
++    ):
+         """Perform detection and tracking given a new image.
+ 
+         Input images are accepted at any resolution, resizing and cropping is
+@@ -68,14 +82,31 @@ class CoMotion(nn.Module):
+ 
+         # Get detections
+         detect_out = self.detection_model(cropped_image, cropped_K)
+-        nms_out = detect.decode_network_outputs(
+-            K,
+-            self.smpl_decoder,
+-            detect_out,
+-            std=0.08,
+-            iou_thr=0.4,
+-            conf_thr=0.1,
+-        )
++        if external_detections is not None:
++            # BoxMOT / Ultralytics person boxes drive recall; CoMotion's own
++            # candidates supply SMPL poses but their confidence is not a hard
++            # gate.  See utils/boxmot_detections.py.
++            from ..utils.boxmot_detections import build_detections_from_boxes
++
++            boxes, scores = external_detections
++            nms_out = build_detections_from_boxes(
++                self,
++                detect_out,
++                K,
++                boxes,
++                scores,
++                min_match_iou=external_min_match_iou,
++                person_height=external_person_height,
++            )
++        else:
++            nms_out = detect.decode_network_outputs(
++                K,
++                self.smpl_decoder,
++                detect_out,
++                std=0.08,
++                iou_thr=0.4,
++                conf_thr=0.1,
++            )
+ 
+         if detection_only:
+             return nms_out
+diff --git a/src/comotion_demo/utils/smpl_kinematics.py b/src/comotion_demo/utils/smpl_kinematics.py
+index 44cc847..4256a53 100644
+--- a/src/comotion_demo/utils/smpl_kinematics.py
++++ b/src/comotion_demo/utils/smpl_kinematics.py
+@@ -3,6 +3,8 @@
+ import os
+ import pickle
+ 
++from . import _compat  # noqa: F401  (must precede chumpy on NumPy 2.x)
++
+ import chumpy
+ import einops as eo
+ import numpy as np
+@@ -16,9 +18,13 @@ TRANS_DOF = 3
+ FACE_VERTEX_IDXS = [332, 6260, 2800, 4071, 583]
+ NUM_PARTS_AUX = 27
+ 
+-smpl_dir = os.path.join(os.path.dirname(__file__), "../data/smpl")
++smpl_dir = os.environ.get(
++    "SMPL_DIR", os.path.join(os.path.dirname(__file__), "../data/smpl")
++)
+ extra_ref = torch.load(f"{smpl_dir}/extra_smpl_reference.pt", weights_only=True)
+-smpl_model_path = f"{smpl_dir}/SMPL_NEUTRAL.pkl"
++smpl_model_path = os.environ.get(
++    "SMPL_MODEL_PATH", os.path.join(smpl_dir, "SMPL_NEUTRAL.pkl")
++)
+ assert os.path.exists(smpl_model_path), (
+     "Please download the neutral SMPL body model from https://smpl.is.tue.mpg.de/ and"
+     "rename it to SMPL_NEUTRAL.pkl, copying it into src/comotion_demo/data/smpl/"
+@@ -91,6 +97,14 @@ class SMPLKinematics(nn.Module):
+ 
+             self.register_buffer(k, v, persistent=False)
+ 
++        faces = smpl_neutral.get("f")
++        if faces is not None:
++            if isinstance(faces, chumpy.ch.Ch):
++                faces = np.array(faces)
++            elif not isinstance(faces, np.ndarray):
++                faces = faces.toarray()
++            self.register_buffer("faces", torch.tensor(faces).long(), persistent=False)
++
+         # Precompute intermediate matrices
+         self.register_buffer(
+             "joint_shapedirs",
+diff --git a/src/comotion_demo/utils/_compat.py b/src/comotion_demo/utils/_compat.py
+new file mode 100644
+--- /dev/null
++++ b/src/comotion_demo/utils/_compat.py
+@@ -0,0 +1,30 @@
++"""Compatibility shims for running CoMotion on Python 3.12 + NumPy 2.x.
++
++The official CoMotion environment pins Python 3.10 + older NumPy.  The
++``chumpy`` package used by the SMPL pickle was removed from NumPy 2.x names and
++uses ``inspect.getargspec``.  Importing this module before ``chumpy`` restores
++just enough aliases to unpickle the SMPL model.
++"""
++
++from __future__ import annotations
++
++import inspect
++
++import numpy as np
++
++if not hasattr(inspect, "getargspec"):
++    inspect.getargspec = inspect.getfullargspec  # type: ignore[attr-defined]
++
++for _name, _value in {
++    "bool": bool,
++    "int": int,
++    "float": float,
++    "complex": complex,
++    "object": object,
++    "unicode": str,
++    "str": str,
++}.items():
++    if not hasattr(np, _name):
++        setattr(np, _name, _value)
++
++__all__: tuple[str, ...] = ()
+diff --git a/src/comotion_demo/utils/boxmot_detections.py b/src/comotion_demo/utils/boxmot_detections.py
+new file mode 100644
+--- /dev/null
++++ b/src/comotion_demo/utils/boxmot_detections.py
+@@ -0,0 +1,160 @@
++# Copyright (C) 2025 Apple Inc. All Rights Reserved.
++"""Build CoMotion detection tensors from an external 2D person detector.
++
++The external detector (BoxMOT / Ultralytics) supplies boxes and scores.  For
++each box we either select the closest CoMotion pose hypothesis (ignoring the
++internal confidence threshold) or fall back to a default SMPL pose placed at
++the box center with a height-based depth estimate.  The resulting tensors have
++the same schema as ``decode_network_outputs`` so ``TrackHandler`` and the pose
++update module can consume them unchanged.
++"""
++
++from __future__ import annotations
++
++from typing import Sequence
++
++import numpy as np
++import torch
++
++from . import helper
++
++
++def _as_tensor(values, *, device: torch.device, dtype=torch.float32) -> torch.Tensor:
++    if isinstance(values, torch.Tensor):
++        return values.to(device=device, dtype=dtype)
++    return torch.as_tensor(np.asarray(values), dtype=dtype, device=device)
++
++
++def _iou_xyxy(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
++    """IoU between ``a`` (N, 4) and ``b`` (M, 4) boxes."""
++    if len(a) == 0 or len(b) == 0:
++        return torch.zeros((len(a), len(b)), device=a.device, dtype=a.dtype)
++    lt = torch.maximum(a[:, None, :2], b[None, :, :2])
++    rb = torch.minimum(a[:, None, 2:], b[None, :, 2:])
++    wh = (rb - lt).clamp(min=0)
++    inter = wh[..., 0] * wh[..., 1]
++    area_a = ((a[:, 2] - a[:, 0]).clamp(min=0) * (a[:, 3] - a[:, 1]).clamp(min=0))[:, None]
++    area_b = ((b[:, 2] - b[:, 0]).clamp(min=0) * (b[:, 3] - b[:, 1]).clamp(min=0))[None, :]
++    union = (area_a + area_b - inter).clamp(min=1e-6)
++    return inter / union
++
++
++def _fallback_trans(box: torch.Tensor, K: torch.Tensor, person_height: float) -> torch.Tensor:
++    """Place a default-height person at the box center using pinhole geometry."""
++    x1, y1, x2, y2 = box.tolist()
++    h_px = max(float(y2 - y1), 1.0)
++    fx = float(K[..., 0, 0].reshape(-1)[0])
++    fy = float(K[..., 1, 1].reshape(-1)[0])
++    cx0 = float(K[..., 0, 2].reshape(-1)[0])
++    cy0 = float(K[..., 1, 2].reshape(-1)[0])
++    depth = fy * float(person_height) / h_px
++    cx = 0.5 * (x1 + x2)
++    cy = 0.5 * (y1 + y2)
++    x = (cx - cx0) * depth / fx
++    y = (cy - cy0) * depth / fy
++    return torch.tensor([x, y, depth], dtype=torch.float32, device=box.device)
++
++
++def build_detections_from_boxes(
++    model,
++    detect_out,
++    K: torch.Tensor,
++    boxes: Sequence,
++    scores: Sequence,
++    *,
++    min_match_iou: float = 0.05,
++    person_height: float = 1.70,
++    fallback: bool = True,
++    conf_power: float = 0.25,
++) -> dict[str, torch.Tensor]:
++    """Return CoMotion-style detections driven by external person boxes.
++
++    ``boxes`` are ``[x1, y1, x2, y2]`` in the original input image and
++    ``scores`` are detector confidences in ``[0, 1]``.  CoMotion's own
++    candidates are still used as pose proposals; their confidence is only a
++    tie-breaker and never a hard filter.
++    """
++    device = detect_out.betas.device
++    K = K.to(device=device, dtype=torch.float32)
++    boxes_t = _as_tensor(boxes, device=device).reshape(-1, 4)
++    scores_t = _as_tensor(scores, device=device).reshape(-1).clamp(1e-4, 1.0 - 1e-4)
++    num_boxes = len(boxes_t)
++
++    # Decode all internal candidates once.
++    from ..models import detect as detect_module
++
++    pose_all = detect_module.get_smpl_pose(detect_out.delta_root_orient, detect_out.delta_body_pose)
++    pred_3d_all = model.smpl_decoder(
++        detect_out.betas, pose_all, detect_out.trans, output_format="joints_face"
++    )
++    pred_2d_all = helper.project_to_2d(K, pred_3d_all).detach()
++    cand_xy1 = pred_2d_all.min(dim=-2)[0][0]
++    cand_xy2 = pred_2d_all.max(dim=-2)[0][0]
++    cand_boxes = torch.cat([cand_xy1, cand_xy2], dim=-1)
++
++    keep_betas: list[torch.Tensor] = []
++    keep_pose: list[torch.Tensor] = []
++    keep_trans: list[torch.Tensor] = []
++    keep_pred3d: list[torch.Tensor] = []
++    keep_pred2d: list[torch.Tensor] = []
++    keep_conf: list[torch.Tensor] = []
++
++    chosen: dict[int, int] = {}
++    if num_boxes:
++        iou = _iou_xyxy(boxes_t, cand_boxes)
++        # Prefer overlap with the external box; process higher-confidence boxes
++        # first so a strong detection wins a contested pose hypothesis.
++        order = torch.argsort(scores_t, descending=True)
++        used = torch.zeros(len(cand_boxes), dtype=torch.bool, device=device)
++
++        for box_idx in order.tolist():
++            row = iou[box_idx].clone()
++            row[used] = -1.0
++            best_iou, best_idx = row.max(dim=0)
++            if float(best_iou) >= float(min_match_iou):
++                chosen[box_idx] = int(best_idx)
++                used[best_idx] = True
++
++    for i in range(num_boxes):
++        if i in chosen:
++            idx = chosen[i]
++            keep_betas.append(detect_out.betas[0, idx])
++            keep_pose.append(pose_all[0, idx])
++            keep_trans.append(detect_out.trans[0, idx])
++            keep_pred3d.append(pred_3d_all[0, idx])
++            keep_pred2d.append(pred_2d_all[0, idx])
++            keep_conf.append(torch.logit(scores_t[i]).reshape(1))
++        elif fallback:
++            betas = torch.zeros(10, device=device, dtype=torch.float32)
++            pose = model.smpl_decoder.mean_pose.to(device)
++            trans = _fallback_trans(boxes_t[i], K, float(person_height))
++            pred3d = model.smpl_decoder(
++                betas.unsqueeze(0), pose.unsqueeze(0), trans.unsqueeze(0), output_format="joints_face"
++            )[0]
++            pred2d = helper.project_to_2d(K, pred3d.unsqueeze(0))[0]
++            keep_betas.append(betas)
++            keep_pose.append(pose)
++            keep_trans.append(trans)
++            keep_pred3d.append(pred3d)
++            keep_pred2d.append(pred2d)
++            keep_conf.append(torch.logit(scores_t[i]).reshape(1))
++
++    if not keep_betas:
++        empty = torch.empty((1, 0), device=device)
++        return {
++            "betas": torch.zeros((1, 0, 10), device=device),
++            "pose": torch.zeros((1, 0, 72), device=device),
++            "trans": torch.zeros((1, 0, 3), device=device),
++            "pred_3d": torch.zeros((1, 0, 27, 3), device=device),
++            "pred_2d": torch.zeros((1, 0, 27, 2), device=device),
++            "conf": empty.unsqueeze(-1),
++        }
++
++    return {
++        "betas": torch.stack(keep_betas).unsqueeze(0),
++        "pose": torch.stack(keep_pose).unsqueeze(0),
++        "trans": torch.stack(keep_trans).unsqueeze(0),
++        "pred_3d": torch.stack(keep_pred3d).unsqueeze(0),
++        "pred_2d": torch.stack(keep_pred2d).unsqueeze(0),
++        "conf": torch.stack(keep_conf).unsqueeze(0),
++    }

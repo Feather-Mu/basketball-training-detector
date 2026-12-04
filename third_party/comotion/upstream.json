@@ -1,0 +1,6 @@
+{
+  "repository": "https://github.com/apple-aiml-research/ml-comotion.git",
+  "commit": "04b035af79a68267f6bb722b61bf5f13cb2b0068",
+  "patch": "integration.patch",
+  "purpose": "Optional research-only CoMotion integration; no model weights or SMPL data are included."
+}

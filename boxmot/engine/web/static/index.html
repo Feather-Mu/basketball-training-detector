@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="color-scheme" content="light"><title>BoxMOT · 模型工作台</title>
+  <link rel="stylesheet" href="/static/style.css"><link rel="stylesheet" href="/static/court.css"><script src="/static/app.js" defer></script><script src="/static/court.js" defer></script>
+</head>
+<body>
+<main>
+  <section class="intro"><div><p class="eyebrow">DETECT · TRACK · ESTIMATE</p><h1>组合模型，让运动可见。</h1><p>选择检测器、身份关联与姿态模型，运行你的视频。</p></div><span class="tag">视频分析</span></section>
+  <div class="workspace">
+  <form id="run-form" class="panel settings">
+    <div class="panel-title"><h2>配置任务</h2><button id="reset" type="reset" class="text-button">重置</button></div>
+    <fieldset><legend>分析模式</legend><div class="mode-tabs">
+      <label><input type="radio" name="mode" value="track"><span>目标跟踪</span></label>
+      <label><input type="radio" name="mode" value="pose" checked><span>2D 姿态</span></label>
+      <label><input type="radio" name="mode" value="comotion"><span>CoMotion 3D</span></label>
+    </div><p id="mode-hint" class="hint"></p></fieldset>
+    <fieldset><legend>输入视频</legend>
+      <label class="sr-only" for="source">视频路径或已有视频</label>
+      <input id="source" list="video-list" required placeholder="选择视频或填写工作目录内路径" autocomplete="off"><datalist id="video-list"></datalist>
+      <label class="upload" for="upload"><span>＋ 上传视频</span><span id="upload-name">MP4 / MOV / AVI / MKV / WebM</span></label>
+      <input id="upload" class="sr-only" type="file" accept=".mp4,.mov,.avi,.mkv,.webm,.m4v"><p id="upload-status" class="hint" role="status"></p>
+    </fieldset>
+    <fieldset><legend>模型组合</legend>
+      <div id="pose-fields"><label for="pose-model">姿态模型</label><select id="pose-model"><option value="yolo">YOLO-Pose · 检测 + 关键点</option><option value="rtmpose">RTMPose · Top-down</option><option value="vitpose">ViTPose · Top-down</option></select>
+      <div id="pose-weight-field"><label for="pose-weights">姿态权重</label><select id="pose-weights"><option value="">自动选择默认权重</option></select><div id="pose-custom-field" hidden><label for="pose-custom">自定义姿态权重</label><input id="pose-custom" list="pose-list" placeholder="本地路径 / URL"><datalist id="pose-list"></datalist></div></div></div>
+      <div id="native-field" hidden><label class="check"><input id="native" type="checkbox">使用 CoMotion 原生检测头</label></div>
+      <div id="detector-field"><label for="detector">人体检测器</label><select id="detector"><option value="">自动选择默认人体检测器</option></select><p id="detector-hint" class="hint"></p><div id="detector-custom-field" hidden><label for="detector-custom">自定义检测器</label><input id="detector-custom" list="detector-list" placeholder="模型名称、配置或权重路径"><datalist id="detector-list"></datalist></div></div>
+      <div id="tracker-fields"><label for="tracker">跟踪器</label><select id="tracker"></select><label class="check"><input id="use-reid" type="checkbox" checked>ReID 身份关联 <small id="reid-hint">减少遮挡后的 ID 切换</small></label><div id="reid-field"><label for="reid-weights">ReID 权重</label><select id="reid-weights"><option value="">自动选择默认权重</option></select><div id="reid-custom-field" hidden><label for="reid-custom">自定义 ReID 权重</label><input id="reid-custom" list="reid-list" placeholder="模型名称、配置或权重路径"><datalist id="reid-list"></datalist></div></div></div>
+    </fieldset>
+    <fieldset class="court-settings"><legend>篮球场定位 <small>固定机位</small></legend>
+      <label class="check"><input id="court-enabled" type="checkbox">启用半场定位与左右对比视频</label>
+      <div id="court-options" hidden>
+        <label for="court-template">球场模板</label><select id="court-template"><option value="half">普通半场 · 15 × 14 m</option><option value="3x3">标准 3×3 · 15 × 11 m</option><option value="custom">自定义尺寸</option></select>
+        <div class="two-col"><div><label for="court-width">宽度 / m</label><input id="court-width" type="number" min="5" max="30" step="0.1" value="15"></div><div><label for="court-length">深度 / m</label><input id="court-length" type="number" min="6" max="35" step="0.1" value="14"></div></div>
+        <button id="court-open" type="button" class="secondary full-width">打开球场标定</button>
+        <p id="court-calibration-status" class="hint" role="status">先选视频，再标定球场。</p>
+        <label for="court-trail">轨迹长度 / 秒</label><input id="court-trail" type="number" min="0" max="30" step="0.5" value="3">
+        <p class="hint">先输出所有 ID，完成后可选择单个 ID 高亮。跳跃、脚部遮挡及 ID 切换会影响位置估计。</p>
+      </div>
+    </fieldset>
+    <details><summary>推理与输出设置</summary><div class="two-col">
+      <div><label for="device">运行设备</label><input id="device" list="device-list" value="cuda:0"><datalist id="device-list"><option value="cuda:0"><option value="cpu"></datalist></div>
+      <div><label for="image-size">输入尺寸</label><input id="image-size" type="number" min="32" max="4096" value="1280" required></div>
+      <div><label for="confidence">检测置信度</label><input id="confidence" type="number" min="0" max="1" step="0.01" value="0.2" required></div>
+      <div><label for="max-frames">帧数上限 <small>0 为全部</small></label><input id="max-frames" type="number" min="0" step="1" value="0" required></div>
+    </div><label class="check"><input id="save-video" type="checkbox" checked>保存结果视频</label>
+    <div id="comotion-fields" hidden><label class="check"><input id="save-mesh" type="checkbox">导出 SMPL 网格 NPZ</label><label class="check"><input id="cleanup" type="checkbox">过滤低匹配轨迹 <small>可能丢失远处小目标</small></label>
+      <label for="smpl-model">SMPL 模型路径 <small>可选</small></label><input id="smpl-model" placeholder="使用现有 SMPL_NEUTRAL.pkl">
+      <div class="two-col"><div><label for="focal">焦距 / px <small>可选</small></label><input id="focal" type="number" min="1" placeholder="自动估计"></div><div><label for="max-tracks">最大轨迹数</label><input id="max-tracks" type="number" value="100" min="1" max="1000"></div>
+      <div><label for="init-conf">初始化置信度</label><input id="init-conf" type="number" value="0.05" min="0" max="1" step="0.01"></div><div><label for="init-match">初始化匹配阈值</label><input id="init-match" type="number" value="0.5" min="0" max="1" step="0.01"></div>
+      <div><label for="min-iou">候选姿态 IoU</label><input id="min-iou" type="number" value="0.05" min="0" max="1.01" step="0.01"></div></div>
+    </div></details>
+    <p id="error" class="error" role="alert" hidden></p><button id="start" class="primary" type="submit">开始分析</button><p class="footnote">每次运行一个任务，配置和结果自动保存在本地。</p>
+  </form>
+  <section class="output">
+    <div class="panel viewer"><div class="panel-title"><h2>运行预览</h2><span id="status" class="status">等待运行</span></div>
+      <div class="screen"><div id="empty" class="empty"><svg viewBox="0 0 200 160" width="190" height="152" aria-hidden="true"><path d="M40 38V22h22M138 22h22v16M40 122v16h22M138 138h22v-16" fill="none" stroke="#45566e" stroke-width="2"/><g fill="none" stroke="#54d6b4" stroke-width="3"><circle cx="100" cy="45" r="10"/><path d="M100 55v32m-26-16 26-9 26 9M100 87l-17 28m17-28 17 28"/></g><g fill="#54d6b4"><circle cx="100" cy="62" r="4"/><circle cx="74" cy="71" r="4"/><circle cx="126" cy="71" r="4"/><circle cx="100" cy="87" r="4"/><circle cx="83" cy="115" r="4"/><circle cx="117" cy="115" r="4"/></g></svg><h3>准备好你的下一段视频</h3><p>完成左侧配置，运行后将在这里显示实时帧预览。</p></div><img id="preview" alt="当前任务的推理预览帧" hidden><video id="result-video" controls playsinline hidden></video></div>
+      <div class="run-info"><div><span id="stage">尚未开始</span><p id="metrics">模型输出与进度将在运行时显示</p></div><button id="cancel" type="button" class="secondary" hidden>停止任务</button></div><progress id="progress" max="100" value="0" aria-label="推理进度"></progress>
+    </div>
+    <div id="court-results" class="panel" hidden><div class="panel-title"><h2>场上位置对比</h2><span class="tag">左侧球场 · 右侧视频</span></div><div class="court-result-body"><label for="court-focus">高亮球员 ID</label><div class="court-result-actions"><select id="court-focus"><option value="">所有球员</option></select><button id="court-render" type="button" class="secondary">重新生成对比视频</button></div><p id="court-result-info" class="hint"></p><p class="hint">使用已缓存的检测与姿态结果，更换 ID 不重新运行模型。</p></div></div>
+    <div class="panel"><div class="panel-title"><h2>输出文件</h2><a id="config-link" hidden>下载配置</a></div><div id="files" class="files"><p class="muted">完成后可下载视频、轨迹数据和网格。</p></div></div>
+    <details class="panel logs"><summary>运行日志 <span>查看模型加载与错误详情</span></summary><pre id="log">等待任务启动…</pre></details>
+    <div class="panel history"><div class="panel-title"><h2>最近任务</h2><button id="refresh" type="button" class="text-button">刷新</button></div><div id="history"><p class="muted">暂无运行记录</p></div></div>
+  </section></div>
+  <footer><span>BoxMOT / 模型自由组合 · <a href="https://github.com/Feather-Mu/basketball-training-detector" target="_blank" rel="noopener noreferrer">源码 · AGPL-3.0</a></span><span id="environment">正在读取运行环境…</span></footer>
+</main>
+<dialog id="court-dialog" aria-labelledby="court-dialog-title"><div class="court-dialog-head"><div><h2 id="court-dialog-title">固定机位 · 球场标定</h2><p class="hint">点的位置保存在原视频坐标中，不受预览缩放影响。</p></div><button id="court-close" type="button" class="text-button">关闭</button></div>
+  <div class="court-toolbar"><label for="court-seconds">取帧时间 / 秒<input id="court-seconds" type="number" min="0" value="0" step="0.1"></label><button id="court-load" type="button" class="secondary">加载视频帧</button><button id="court-detect" type="button" class="secondary">自动找线</button><label for="court-reference">标定参照<select id="court-reference"><option value="boundary">半场四角</option><option value="key">罚球区四角 · 4.9 × 5.8 m</option></select></label><button id="court-clear" type="button" class="text-button">清空标定点</button></div>
+  <div class="court-calibration-grid"><div><canvas id="court-canvas" width="1280" height="720" aria-label="视频标定画布，点击标记四个球场角点"></canvas><p id="court-point-hint" class="hint" role="status">加载视频后，按图示顺序点击四个地面交点。</p><div id="court-candidates-field" hidden><label for="court-candidates">自动候选边界 <small>需核对底线方向</small></label><select id="court-candidates"></select><div class="court-order-actions"><button id="court-rotate" type="button" class="text-button">起点顺移一角</button><button id="court-reverse" type="button" class="text-button">反转顺序</button></div></div></div>
+    <aside><canvas id="court-guide" width="300" height="310" aria-label="球场四个参考点的对应顺序"></canvas><p class="hint">依次点击：① 底线左角，② 底线右角，③ 远端右角，④ 远端左角。左右按本图的球场方向，勿按透视后画面上下猜测。</p><p class="hint">罚球区模式的四角对应矩形禁区，①②位于底线。不要点击篮筐、篮板或球员。</p><p id="court-detection-message" class="hint"></p></aside></div>
+  <p id="court-dialog-error" class="error" role="alert" hidden></p><div class="court-dialog-foot"><button id="court-export" type="button" class="secondary">导出标定 JSON</button><label class="text-button" for="court-import">导入标定 JSON</label><input id="court-import" class="sr-only" type="file" accept=".json"><button id="court-apply" type="button" class="primary">确认并使用标定</button></div>
+</dialog>
+</body></html>
